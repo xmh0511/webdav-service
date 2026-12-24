@@ -10,6 +10,9 @@ actix-web-httpauth = "0.8" # Or latest compatible version
 env_logger = "0.11.8"
 clap = { version = "4.5.35", features = ["derive"] }
 log = "0.4.27"
+rpassword = "7.5.5"
+tokio = { version = "1.44.2", features = ["sync"] }
+xmltree = "0.10.3"
 #elevated-command = "1.1.2"
 #runas-rs = "0.1.0"
 

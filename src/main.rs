@@ -1,15 +1,17 @@
-use actix_web::{App, HttpServer, web};
+use actix_web::{App, Either, HttpResponse, HttpServer, web};
 use actix_web::{Error as ActixError, error::ErrorUnauthorized};
 use actix_web::{dev::ServiceRequest, middleware};
 use actix_web_httpauth::extractors::basic::BasicAuth;
 use actix_web_httpauth::middleware::HttpAuthentication;
 use clap::{Parser, Subcommand};
 use dav_server::actix::*;
-use dav_server::{DavConfig, DavHandler, localfs::LocalFs, memls::MemLs};
+use dav_server::{DavHandler, DavMethodSet, davpath::DavPath, localfs::LocalFs};
 use env_logger::Env;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+
+mod locks;
 
 #[cfg(target_os = "windows")]
 mod windows;
@@ -37,25 +39,64 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    #[command(
+        name = "restart-windows-webdav-client",
+        about = "Restart the Windows WebClient service"
+    )]
     WebClient {},
     Start {
         #[arg(
             short,
-            long,
-            help = "Defaults to 127.0.0.1:4918; use 0.0.0.0 to expose all interfaces (HTTP is unencrypted)"
+            long = "listen",
+            visible_alias = "addr",
+            value_name = "IP:PORT",
+            help = "Listen address (default: 127.0.0.1:4918; HTTP is unencrypted)"
         )]
-        addr: Option<SocketAddrV4>,
-        #[arg(short, long, help = "Username; must be provided together with --pass")]
+        addr: Option<SocketAddr>,
+        #[arg(
+            short = 'u',
+            long = "username",
+            visible_alias = "user",
+            help = "Enable Basic authentication; prompts for password if omitted"
+        )]
         user: Option<String>,
-        #[arg(short, long, help = "Password; must be provided together with --user")]
+        #[arg(
+            short = 'p',
+            long = "password",
+            visible_alias = "pass",
+            value_name = "PASSWORD",
+            help = "Password (prefer interactive entry to avoid exposing it in process arguments)"
+        )]
         pass: Option<String>,
-        #[arg(short, long)]
-        dir: Option<String>,
-        #[arg(short, long, default_value = "")]
+        #[arg(
+            short = 'd',
+            long = "directory",
+            visible_alias = "dir",
+            value_name = "PATH",
+            help = "Directory to share (default: current directory)"
+        )]
+        dir: Option<PathBuf>,
+        #[arg(
+            short = 'r',
+            long = "path-prefix",
+            visible_alias = "route",
+            value_name = "PREFIX",
+            help = "URL path prefix, e.g. /dav",
+            default_value = ""
+        )]
         route: String,
+        #[arg(long, help = "Reject WebDAV write operations")]
+        read_only: bool,
     },
+    #[command(
+        name = "configure-windows-webdav-auth",
+        about = "Configure Windows WebClient Basic authentication"
+    )]
     BasicLevel {
-        #[arg(long)]
+        #[arg(
+            long = "allow-http",
+            help = "Allow Basic authentication over HTTP as well as HTTPS"
+        )]
         http: bool,
     },
 }
@@ -86,12 +127,14 @@ fn build_auth_config(
 ) -> io::Result<Option<AuthConfig>> {
     match (username, password) {
         (None, None) => Ok(None),
-        (Some(username), Some(password)) if !username.trim().is_empty() && !password.is_empty() => {
+        (Some(username), Some(password))
+            if !username.trim().is_empty() && !username.contains(':') && !password.is_empty() =>
+        {
             Ok(Some(AuthConfig { username, password }))
         }
         (Some(_), Some(_)) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "username and password must not be empty",
+            "username and password must not be empty, and username must not contain ':'",
         )),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -100,21 +143,50 @@ fn build_auth_config(
     }
 }
 
-pub async fn dav_handler(req: DavRequest, dav_handler: web::Data<DavHandler>) -> DavResponse {
-    if let Some(prefix) = req.prefix() {
-        log::debug!("DAV request prefix: {}", prefix);
-        let config = DavConfig::new().strip_prefix(prefix);
-        dav_handler.handle_with(config, req.request).await.into()
-    } else {
-        dav_handler.handle(req.request).await.into()
+fn valid_prefix(prefix: &str) -> bool {
+    prefix.is_empty()
+        || (prefix != "/"
+            && !prefix.ends_with('/')
+            && DavPath::new(prefix).is_ok_and(|path| path.as_bytes() == prefix.as_bytes()))
+}
+
+fn matches_prefix(path: &str, prefix: &str) -> bool {
+    DavPath::new(path).is_ok_and(|path| {
+        let path = path.as_bytes();
+        let prefix = prefix.as_bytes();
+        path == prefix
+            || (path.starts_with(prefix)
+                && (prefix.is_empty() || path.get(prefix.len()) == Some(&b'/')))
+    })
+}
+
+async fn dav_handler(
+    req: DavRequest,
+    dav_handler: web::Data<DavHandler>,
+    prefix: web::Data<String>,
+) -> Either<DavResponse, HttpResponse> {
+    if !(req.request.method() == "OPTIONS" && req.request.uri().path() == "*")
+        && !matches_prefix(req.request.uri().path(), &prefix)
+    {
+        return Either::Right(HttpResponse::NotFound().finish());
     }
+    if let Some(destination) = req.request.headers().get("destination") {
+        let path = destination
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<actix_web::http::Uri>().ok());
+        if !path.is_some_and(|uri| matches_prefix(uri.path(), &prefix)) {
+            return Either::Right(HttpResponse::BadRequest().finish());
+        }
+    }
+    Either::Left(dav_handler.handle(req.request).await.into())
 }
 
 #[actix_web::main]
 async fn main() -> io::Result<()> {
     env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
     let args = Args::parse();
-    let (addr, user, pass, dir, route) = match args.command {
+    let (addr, user, pass, dir, route, read_only) = match args.command {
         Commands::WebClient {} => {
             #[cfg(target_os = "windows")]
             {
@@ -126,7 +198,7 @@ async fn main() -> io::Result<()> {
             {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "the webclient command is only supported on Windows",
+                    "the restart-windows-webdav-client command is only supported on Windows",
                 ));
             }
         }
@@ -136,7 +208,8 @@ async fn main() -> io::Result<()> {
             pass,
             dir,
             route,
-        } => (addr, user, pass, dir, route),
+            read_only,
+        } => (addr, user, pass, dir, route, read_only),
         Commands::BasicLevel { http } => {
             #[cfg(target_os = "windows")]
             {
@@ -148,63 +221,91 @@ async fn main() -> io::Result<()> {
                 let _ = http;
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "the basic-level command is only supported on Windows",
+                    "the configure-windows-webdav-auth command is only supported on Windows",
                 ));
             }
         }
     };
-    log::debug!("DAV route prefix: {}", route);
-    let addr = addr.unwrap_or(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4918));
+    let route = route.trim_end_matches('/').to_owned();
+    if !valid_prefix(&route) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path prefix must be an absolute, normalized URL path without a trailing slash",
+        ));
+    }
+    let addr = addr.unwrap_or(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4918));
     let dir = if let Some(dir) = dir {
-        let path = PathBuf::from(dir);
-        if !path.is_dir() {
-            panic!("dir must be a directory");
-        }
-        path
+        dir
     } else {
         std::env::current_dir()?
     };
+    let dir = dir.canonicalize().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot access directory {}: {error}", dir.display()),
+        )
+    })?;
+    if !dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a directory: {}", dir.display()),
+        ));
+    }
+    let pass = match (&user, pass) {
+        (Some(_), None) => Some(rpassword::prompt_password("Password: ")?),
+        (_, pass) => pass,
+    };
     let auth_config = build_auth_config(user, pass)?;
-    let dav_server = DavHandler::builder()
+    let mut config = DavHandler::builder()
         .strip_prefix(&route)
         .filesystem(LocalFs::new(dir.as_path(), false, false, false))
-        .locksystem(MemLs::new())
-        .build_handler();
-
-    log::info!(
-        "service on addr {} with the directory {}",
-        addr,
-        dir.as_path().to_string_lossy()
-    );
-
-    if auth_config.is_some() {
-        HttpServer::new(move || {
-            App::new()
-                .wrap(middleware::Logger::default()) // 启用日志
-                .app_data(auth_config.clone())
-                .app_data(web::Data::new(dav_server.clone()))
-                .wrap(HttpAuthentication::basic(do_auth))
-                .service(web::resource("/{tail:.*}").to(dav_handler))
-        })
-        .bind(addr)?
-        .run()
-        .await
-    } else {
-        HttpServer::new(move || {
-            App::new()
-                .wrap(middleware::Logger::default()) // 启用日志
-                .app_data(web::Data::new(dav_server.clone()))
-                .service(web::resource("/{tail:.*}").to(dav_handler))
-        })
-        .bind(addr)?
-        .run()
-        .await
+        .locksystem(locks::ExpiringLocks::new());
+    if read_only {
+        config = config.methods(DavMethodSet::WEBDAV_RO);
     }
+    let dav_server = config.build_handler();
+    let prefix = web::Data::new(route);
+
+    let anonymous = auth_config.is_none();
+    let server = HttpServer::new(move || {
+        App::new()
+            .wrap(middleware::Logger::default())
+            .app_data(auth_config.clone())
+            .app_data(prefix.clone())
+            .app_data(web::Data::new(dav_server.clone()))
+            .wrap(middleware::Condition::new(
+                !anonymous,
+                HttpAuthentication::basic(do_auth),
+            ))
+            .service(web::resource("/{tail:.*}").to(dav_handler))
+    })
+    .bind(addr)?;
+    log::info!(
+        "{}service on {:?} with directory {}",
+        if anonymous { "anonymous " } else { "" },
+        server.addrs(),
+        dir.display()
+    );
+    server.run().await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::build_auth_config;
+    use super::{build_auth_config, dav_handler, matches_prefix, valid_prefix};
+    use actix_web::{App, http::StatusCode, test as awtest, web};
+    use dav_server::{DavHandler, DavMethodSet, memfs::MemFs};
+
+    #[test]
+    fn prefix_matches_path_segments_after_normalization() {
+        assert!(matches_prefix("/dav/file", "/dav"));
+        assert!(matches_prefix("/dav", "/dav"));
+        assert!(!matches_prefix("/davfile", "/dav"));
+        assert!(!matches_prefix("/dav/../file", "/dav"));
+        assert!(!valid_prefix("dav"));
+        assert!(!valid_prefix("/dav/"));
+        assert!(valid_prefix("/dav"));
+        assert!(valid_prefix(""));
+    }
 
     #[test]
     fn no_credentials_disables_authentication() {
@@ -216,10 +317,65 @@ mod tests {
         assert!(build_auth_config(Some("user".into()), None).is_err());
         assert!(build_auth_config(None, Some("pass".into())).is_err());
         assert!(build_auth_config(Some("user".into()), Some(String::new())).is_err());
+        assert!(build_auth_config(Some("user:name".into()), Some("pass".into())).is_err());
         assert!(
             build_auth_config(Some("user".into()), Some("pass".into()))
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[actix_web::test]
+    async fn route_prefix_is_a_path_segment_for_source_and_destination() {
+        let handler = DavHandler::builder()
+            .strip_prefix("/dav")
+            .filesystem(MemFs::new())
+            .build_handler();
+        let app = awtest::init_service(
+            App::new()
+                .app_data(web::Data::new("/dav".to_string()))
+                .app_data(web::Data::new(handler))
+                .service(web::resource("/{tail:.*}").to(dav_handler)),
+        )
+        .await;
+        let put = awtest::TestRequest::put()
+            .uri("/dav/ile.txt")
+            .set_payload("contents")
+            .to_request();
+        assert!(awtest::call_service(&app, put).await.status().is_success());
+        let get = awtest::TestRequest::get().uri("/davfile.txt").to_request();
+        assert_eq!(
+            awtest::call_service(&app, get).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let copy = awtest::TestRequest::default()
+            .method("COPY".parse().unwrap())
+            .uri("/dav/ile.txt")
+            .insert_header(("Destination", "http://localhost/davfile.txt"))
+            .to_request();
+        assert_eq!(
+            awtest::call_service(&app, copy).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[actix_web::test]
+    async fn read_only_mode_rejects_writes() {
+        let handler = DavHandler::builder()
+            .filesystem(MemFs::new())
+            .methods(DavMethodSet::WEBDAV_RO)
+            .build_handler();
+        let app = awtest::init_service(
+            App::new()
+                .app_data(web::Data::new(String::new()))
+                .app_data(web::Data::new(handler))
+                .service(web::resource("/{tail:.*}").to(dav_handler)),
+        )
+        .await;
+        let put = awtest::TestRequest::put()
+            .uri("/file")
+            .set_payload("data")
+            .to_request();
+        assert!(!awtest::call_service(&app, put).await.status().is_success());
     }
 }
