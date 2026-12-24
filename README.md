@@ -23,7 +23,7 @@ Windows 上请将目录替换为有效路径，例如 `--directory "C:\WebDAV"`�
 | `-d, --directory` | 要共享的现有目录，默认为当前工作目录；兼容 `--dir`。 |
 | `-u, --username` | Basic 认证用户名；兼容 `--user`。 |
 | `-p, --password` | Basic 认证密码；省略时会在终端提示输入。兼容 `--pass`。 |
-| `-r, --path-prefix` | WebDAV URL 路径前缀，默认空前缀；兼容 `--route`。 |
+| `-P, --path-prefix` | WebDAV URL 路径前缀，默认空前缀，例如 `/dav`。 |
 | `--read-only` | 只允许 WebDAV 读取操作。 |
 
 不传 `--username` 和 `--password` 即为匿名模式；指定用户名后可在终端交互输入密码。例如：

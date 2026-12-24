@@ -16,14 +16,6 @@ mod locks;
 #[cfg(target_os = "windows")]
 mod windows;
 
-#[cfg(target_os = "windows")]
-#[derive(Parser, Debug)]
-#[command(version, about, long_about = None)]
-struct ResetWebClient {
-    #[arg(short, long)]
-    reset: bool,
-}
-
 #[derive(Clone)]
 struct AuthConfig {
     username: String,
@@ -43,7 +35,7 @@ enum Commands {
         name = "restart-windows-webdav-client",
         about = "Restart the Windows WebClient service"
     )]
-    WebClient {},
+    RestartWindowsWebdavClient {},
     Start {
         #[arg(
             short,
@@ -77,14 +69,13 @@ enum Commands {
         )]
         dir: Option<PathBuf>,
         #[arg(
-            short = 'r',
+            short = 'P',
             long = "path-prefix",
-            visible_alias = "route",
             value_name = "PREFIX",
             help = "URL path prefix, e.g. /dav",
             default_value = ""
         )]
-        route: String,
+        path_prefix: String,
         #[arg(long, help = "Reject WebDAV write operations")]
         read_only: bool,
     },
@@ -92,12 +83,12 @@ enum Commands {
         name = "configure-windows-webdav-auth",
         about = "Configure Windows WebClient Basic authentication"
     )]
-    BasicLevel {
+    ConfigureWindowsWebdavAuth {
         #[arg(
             long = "allow-http",
             help = "Allow Basic authentication over HTTP as well as HTTPS"
         )]
-        http: bool,
+        allow_http: bool,
     },
 }
 
@@ -186,8 +177,8 @@ async fn dav_handler(
 async fn main() -> io::Result<()> {
     env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
     let args = Args::parse();
-    let (addr, user, pass, dir, route, read_only) = match args.command {
-        Commands::WebClient {} => {
+    let (addr, user, pass, dir, path_prefix, read_only) = match args.command {
+        Commands::RestartWindowsWebdavClient {} => {
             #[cfg(target_os = "windows")]
             {
                 windows::run_command("net stop WebClient")?;
@@ -207,18 +198,18 @@ async fn main() -> io::Result<()> {
             user,
             pass,
             dir,
-            route,
+            path_prefix,
             read_only,
-        } => (addr, user, pass, dir, route, read_only),
-        Commands::BasicLevel { http } => {
+        } => (addr, user, pass, dir, path_prefix, read_only),
+        Commands::ConfigureWindowsWebdavAuth { allow_http } => {
             #[cfg(target_os = "windows")]
             {
-                windows::permit_http_auth(http)?;
+                windows::configure_webdav_auth(allow_http)?;
                 return Ok(());
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let _ = http;
+                let _ = allow_http;
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "the configure-windows-webdav-auth command is only supported on Windows",
@@ -226,8 +217,8 @@ async fn main() -> io::Result<()> {
             }
         }
     };
-    let route = route.trim_end_matches('/').to_owned();
-    if !valid_prefix(&route) {
+    let path_prefix = path_prefix.trim_end_matches('/').to_owned();
+    if !valid_prefix(&path_prefix) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "path prefix must be an absolute, normalized URL path without a trailing slash",
@@ -257,14 +248,14 @@ async fn main() -> io::Result<()> {
     };
     let auth_config = build_auth_config(user, pass)?;
     let mut config = DavHandler::builder()
-        .strip_prefix(&route)
+        .strip_prefix(&path_prefix)
         .filesystem(LocalFs::new(dir.as_path(), false, false, false))
         .locksystem(locks::ExpiringLocks::new());
     if read_only {
         config = config.methods(DavMethodSet::WEBDAV_RO);
     }
     let dav_server = config.build_handler();
-    let prefix = web::Data::new(route);
+    let prefix = web::Data::new(path_prefix);
 
     let anonymous = auth_config.is_none();
     let server = HttpServer::new(move || {
@@ -291,8 +282,9 @@ async fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_auth_config, dav_handler, matches_prefix, valid_prefix};
+    use super::{Args, Commands, build_auth_config, dav_handler, matches_prefix, valid_prefix};
     use actix_web::{App, http::StatusCode, test as awtest, web};
+    use clap::Parser;
     use dav_server::{DavHandler, DavMethodSet, memfs::MemFs};
 
     #[test]
@@ -305,6 +297,17 @@ mod tests {
         assert!(!valid_prefix("/dav/"));
         assert!(valid_prefix("/dav"));
         assert!(valid_prefix(""));
+    }
+
+    #[test]
+    fn path_prefix_command_line_options() {
+        for option in ["--path-prefix", "-P"] {
+            let args = Args::try_parse_from(["dav-service", "start", option, "/dav"]).unwrap();
+            assert!(
+                matches!(args.command, Commands::Start { path_prefix, .. } if path_prefix == "/dav")
+            );
+        }
+        assert!(Args::try_parse_from(["dav-service", "start", "--route", "/dav"]).is_err());
     }
 
     #[test]
@@ -326,7 +329,7 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn route_prefix_is_a_path_segment_for_source_and_destination() {
+    async fn path_prefix_is_a_path_segment_for_source_and_destination() {
         let handler = DavHandler::builder()
             .strip_prefix("/dav")
             .filesystem(MemFs::new())
