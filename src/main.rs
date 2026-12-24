@@ -5,7 +5,7 @@ use actix_web_httpauth::extractors::basic::BasicAuth;
 use actix_web_httpauth::middleware::HttpAuthentication;
 use clap::{Parser, Subcommand};
 use dav_server::actix::*;
-use dav_server::{DavConfig, DavHandler, fakels::FakeLs, localfs::LocalFs};
+use dav_server::{DavConfig, DavHandler, localfs::LocalFs, memls::MemLs};
 use env_logger::Env;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -22,10 +22,10 @@ struct ResetWebClient {
     reset: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct AuthConfig {
     username: String,
-    password: Option<String>,
+    password: String,
 }
 
 #[derive(Parser, Debug)]
@@ -39,11 +39,15 @@ struct Args {
 enum Commands {
     WebClient {},
     Start {
-        #[arg(short, long)]
+        #[arg(
+            short,
+            long,
+            help = "Defaults to 127.0.0.1:4918; use 0.0.0.0 to expose all interfaces (HTTP is unencrypted)"
+        )]
         addr: Option<SocketAddrV4>,
-        #[arg(short, long)]
+        #[arg(short, long, help = "Username; must be provided together with --pass")]
         user: Option<String>,
-        #[arg(short, long)]
+        #[arg(short, long, help = "Password; must be provided together with --user")]
         pass: Option<String>,
         #[arg(short, long)]
         dir: Option<String>,
@@ -63,27 +67,42 @@ async fn do_auth(
 ) -> Result<ServiceRequest, (ActixError, ServiceRequest)> {
     let auth_config = req.app_data::<Option<AuthConfig>>().unwrap();
     if let Some(auth_config) = auth_config {
-        log::debug!(
-            "Auth config: {:?} {:?} {:?}\n equal = {}",
-            auth_config,
-            creds.user_id(),
-            creds.password(),
-            creds.password() == auth_config.password.as_deref()
-        );
-        return if creds.user_id() == auth_config.username
-            && creds.password() == auth_config.password.as_deref()
+        if creds.user_id() == auth_config.username
+            && creds.password() == Some(auth_config.password.as_str())
         {
             Ok(req)
         } else {
+            log::debug!("Basic authentication failed for user {}", creds.user_id());
             Err((ErrorUnauthorized("unauthorized"), req))
-        };
+        }
+    } else {
+        Ok(req)
     }
-    Ok(req)
+}
+
+fn build_auth_config(
+    username: Option<String>,
+    password: Option<String>,
+) -> io::Result<Option<AuthConfig>> {
+    match (username, password) {
+        (None, None) => Ok(None),
+        (Some(username), Some(password)) if !username.trim().is_empty() && !password.is_empty() => {
+            Ok(Some(AuthConfig { username, password }))
+        }
+        (Some(_), Some(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "username and password must not be empty",
+        )),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--user and --pass must be provided together",
+        )),
+    }
 }
 
 pub async fn dav_handler(req: DavRequest, dav_handler: web::Data<DavHandler>) -> DavResponse {
     if let Some(prefix) = req.prefix() {
-        println!("prefix == {}", prefix);
+        log::debug!("DAV request prefix: {}", prefix);
         let config = DavConfig::new().strip_prefix(prefix);
         dav_handler.handle_with(config, req.request).await.into()
     } else {
@@ -98,14 +117,18 @@ async fn main() -> io::Result<()> {
     let (addr, user, pass, dir, route) = match args.command {
         Commands::WebClient {} => {
             #[cfg(target_os = "windows")]
-            if let Err(e) = windows::run_command("net stop WebClient") {
-                log::error!("err {e:?}");
+            {
+                windows::run_command("net stop WebClient")?;
+                windows::run_command("net start WebClient")?;
+                return Ok(());
             }
-            #[cfg(target_os = "windows")]
-            if let Err(e) = windows::run_command("net start WebClient") {
-                log::error!("err {e:?}");
+            #[cfg(not(target_os = "windows"))]
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the webclient command is only supported on Windows",
+                ));
             }
-            return Ok(());
         }
         Commands::Start {
             addr,
@@ -113,20 +136,25 @@ async fn main() -> io::Result<()> {
             pass,
             dir,
             route,
-        } => {
-            println!("start");
-            (addr, user, pass, dir, route)
-        }
+        } => (addr, user, pass, dir, route),
         Commands::BasicLevel { http } => {
             #[cfg(target_os = "windows")]
-            if let Err(e) = windows::permit_http_auth(http) {
-                log::error!("err {e:?}");
+            {
+                windows::permit_http_auth(http)?;
+                return Ok(());
             }
-            return Ok(());
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = http;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the basic-level command is only supported on Windows",
+                ));
+            }
         }
     };
-    println!("route == {}", route);
-    let addr = addr.unwrap_or(SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), 4918));
+    log::debug!("DAV route prefix: {}", route);
+    let addr = addr.unwrap_or(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4918));
     let dir = if let Some(dir) = dir {
         let path = PathBuf::from(dir);
         if !path.is_dir() {
@@ -136,14 +164,11 @@ async fn main() -> io::Result<()> {
     } else {
         std::env::current_dir()?
     };
-    let auth_config = user.map(|user| AuthConfig {
-            username: user,
-            password: pass,
-        });
+    let auth_config = build_auth_config(user, pass)?;
     let dav_server = DavHandler::builder()
         .strip_prefix(&route)
         .filesystem(LocalFs::new(dir.as_path(), false, false, false))
-        .locksystem(FakeLs::new())
+        .locksystem(MemLs::new())
         .build_handler();
 
     log::info!(
@@ -174,5 +199,27 @@ async fn main() -> io::Result<()> {
         .bind(addr)?
         .run()
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_auth_config;
+
+    #[test]
+    fn no_credentials_disables_authentication() {
+        assert!(build_auth_config(None, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn authentication_requires_both_nonempty_credentials() {
+        assert!(build_auth_config(Some("user".into()), None).is_err());
+        assert!(build_auth_config(None, Some("pass".into())).is_err());
+        assert!(build_auth_config(Some("user".into()), Some(String::new())).is_err());
+        assert!(
+            build_auth_config(Some("user".into()), Some("pass".into()))
+                .unwrap()
+                .is_some()
+        );
     }
 }
