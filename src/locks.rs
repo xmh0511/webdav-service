@@ -128,12 +128,11 @@ impl DavLockSystem for ExpiringLocks {
         principal: Option<&str>,
         ignore_principal: bool,
         deep: bool,
-        submitted_tokens: Vec<&str>,
+        submitted_tokens: &[String],
     ) -> LsFuture<'_, Result<(), DavLock>> {
         let path = path.clone();
         let principal = principal.map(str::to_owned);
-        let submitted_tokens: Vec<String> =
-            submitted_tokens.into_iter().map(str::to_owned).collect();
+        let submitted_tokens = submitted_tokens.to_vec();
         Box::pin(async move {
             let mut state = self.state.lock().await;
             state.expire().await;
@@ -144,7 +143,7 @@ impl DavLockSystem for ExpiringLocks {
                     principal.as_deref(),
                     ignore_principal,
                     deep,
-                    submitted_tokens.iter().map(String::as_str).collect(),
+                    &submitted_tokens,
                 )
                 .await
         })
@@ -205,7 +204,7 @@ mod tests {
             .refresh(&path, &lock.token, Some(Duration::ZERO))
             .await
             .unwrap();
-        assert!(locks.check(&path, None, false, false, vec![]).await.is_ok());
+        assert!(locks.check(&path, None, false, false, &[]).await.is_ok());
     }
 
     #[actix_web::test]
@@ -217,19 +216,32 @@ mod tests {
             .lock(&path, None, None, None, false, false)
             .await
             .unwrap();
+        assert!(clone.check(&path, None, false, false, &[]).await.is_err());
         assert!(
             clone
-                .check(&path, None, false, false, vec![])
+                .check(&path, None, false, false, &["invalid".to_owned()])
                 .await
                 .is_err()
         );
         assert!(
             clone
-                .check(&path, None, false, false, vec![&lock.token])
+                .check(&path, None, false, false, std::slice::from_ref(&lock.token))
                 .await
                 .is_ok()
         );
         clone.unlock(&path, &lock.token).await.unwrap();
-        assert!(locks.check(&path, None, false, false, vec![]).await.is_ok());
+        assert!(locks.check(&path, None, false, false, &[]).await.is_ok());
+    }
+
+    #[actix_web::test]
+    async fn lock_preserves_owner() {
+        let locks = ExpiringLocks::new();
+        let path = DavPath::new("/file").unwrap();
+        let owner = Element::new("owner");
+        let lock = locks
+            .lock(&path, None, Some(&owner), None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(lock.owner.as_deref(), Some(&owner));
     }
 }

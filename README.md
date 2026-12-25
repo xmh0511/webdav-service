@@ -4,7 +4,7 @@
 
 ## 构建和启动
 
-需要支持 Rust 2024 edition 的工具链（Rust 1.85 或更高版本）。在项目目录中运行：
+需要较新的 Rust 工具链；建议使用最新稳定版。当前锁定的依赖至少需要 Rust 1.89。在项目目录中运行：
 
 ```sh
 cargo build --release --locked

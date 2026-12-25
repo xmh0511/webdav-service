@@ -12,7 +12,7 @@ clap = { version = "4.5.35", features = ["derive"] }
 log = "0.4.27"
 rpassword = "7.5.5"
 tokio = { version = "1.44.2", features = ["sync"] }
-xmltree = "0.10.3"
+xmltree = "0.12.0"
 #elevated-command = "1.1.2"
 #runas-rs = "0.1.0"
 
